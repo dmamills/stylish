@@ -1,88 +1,154 @@
-import { stringify, hyphenateStyleName, isKeyframes } from './utils';
-import { settings, config } from './config';
+import { stringify, hyphenateStyleName, isKeyframes, isAtRule, splitSelector } from './utils';
+import { settings, config, resetConfig } from './config';
 const keys = Object.keys;
 
-let cache = {};
-let theme = {};
+type StyleValue = string | number | boolean | null | undefined | StyleObject;
+interface StyleObject {
+  [key: string]: StyleValue
+}
+
+type Theme = Record<string, any>;
+type ThemeFunction = (theme: Theme) => StyleObject | StyleObject[];
+type StylishArg = StyleObject | ThemeFunction;
+
+let cache: Record<string, string> = {};
+let theme: Theme = {};
 
 function createOrUpdateStyledNode(content: string) {
   const { styleSheetId } = settings();
-  let el = document.getElementById(styleSheetId);
-  if (el) {
-    el.innerHTML = `${el.innerHTML}\n${content}`;
+  const existing = document.getElementById(styleSheetId);
+  if (existing) {
+    existing.appendChild(document.createTextNode(`\n${content}`));
     return;
   }
-  el = document.createElement("style");
+  const el = document.createElement("style");
   el.setAttribute("id", styleSheetId);
-  el.innerHTML = content;
+  el.textContent = content;
   document.head.appendChild(el);
 }
 
-type TimingValues = Record<string, Record<string, string>>
 interface GeneratedRules {
   className: string
   cssRules?: string[]
+  cacheKey?: string
 }
 
-function keyframes(className: string, styles: TimingValues) : GeneratedRules {
+const isSkipped = (value: unknown) : value is null | undefined | boolean => value == null || typeof value === 'boolean';
+const isDeclaration = (value: unknown) : value is string | number => typeof value === 'string' || typeof value === 'number';
+
+// after a comma, whitespace is just formatting. a type selector or
+// combinator can't be compounded onto the class, so it gets a space back
+const LIST_DESCENDANT_REGEX = /^[a-zA-Z*>+~]/;
+
+function nestSelectors(parents: string[], key: string) : string[] {
+  const parts = splitSelector(key).map((part, i) => {
+    if (i === 0) return part;
+    part = part.trim();
+    return LIST_DESCENDANT_REGEX.test(part) ? ` ${part}` : part;
+  });
+  return parents.reduce((acc, parent) => {
+    acc.push(...parts.map(part => `${parent}${part}`));
+    return acc;
+  }, [] as string[]);
+}
+
+function keyframes(className: string, styles: StyleObject) : string {
   const base = `@keyframes ${className} {`;
   const timings = keys(styles).map(timing => {
-    const timingValues = styles[timing];
-    const timingStyles = keys(timingValues).map(timingStyle => {
-      return `${hyphenateStyleName(timingStyle)}: ${timingValues[timingStyle]};`;
-    });
+    const timingValues = styles[timing] as StyleObject;
+    const timingStyles = keys(timingValues)
+      .filter(timingStyle => !isSkipped(timingValues[timingStyle]))
+      .map(timingStyle => {
+        return `${hyphenateStyleName(timingStyle)}: ${timingValues[timingStyle]};`;
+      });
       return `${timing} { ${timingStyles.join(' ')} }`;
   });
 
-  return {
-    className,
-    cssRules: [ `${base} ${timings.join(' ')} }` ]
-  };
+  return `${base} ${timings.join(' ')} }`;
 }
 
-function generateClass(styles) : GeneratedRules {
-  const { hash, id, classPrefix } = settings();
-  let psuedoStyles = {};
-  let hashedStyles = hash(JSON.stringify(styles));
+function generateClass(styles: StyleObject, pending: Record<string, string>) : GeneratedRules {
+  const { id, classPrefix } = settings();
+  const cacheKey = JSON.stringify(styles);
 
-  if(cache[hashedStyles]) {
-    return { className: cache[hashedStyles] };
+  if(cache[cacheKey] || pending[cacheKey]) {
+    return { className: cache[cacheKey] || pending[cacheKey] };
   }
 
-  let className = `${classPrefix}-${id()}`;
-  cache[hashedStyles] = className;
+  const className = `${classPrefix}-${id()}`;
+  const selector = `.${className}`;
 
   const rootKeys = keys(styles);
   if(rootKeys.length == 1 && isKeyframes(rootKeys[0])) {
-    return keyframes(className, styles[rootKeys[0]]);
+    const cssRules = [ keyframes(className, styles[rootKeys[0]] as StyleObject) ];
+    return { className, cssRules, cacheKey };
   }
 
-  function parse(obj, root = '') {
-    return keys(obj).reduce((acc, k) => {
-      if (typeof obj[k] === "string") {
-        acc.push(`${hyphenateStyleName(k)}:`, `${obj[k]};`);
-      } else {
-        psuedoStyles[`${root}${k}`] = parse(obj[k], `${root}${k}`);
+  const toSelector = (suffixes: string[]) => suffixes.map(s => `${selector}${s}`).join(', ');
+
+  // returns the rule for obj's own declarations, followed by its nested
+  // rules in the order they were written
+  function parse(obj: StyleObject, parents: string[]) : string[] {
+    const declarations: string[] = [];
+    const nestedRules: string[] = [];
+
+    keys(obj).forEach(k => {
+      const value = obj[k];
+      if (isSkipped(value)) {
+        return;
       }
-      return acc;
-    }, []);
-  }
 
-  const mainStyles = parse(styles);
-  const selector = `.${className}`;
-  const cssRules = [
-    stringify(selector, mainStyles),
-    ...keys(psuedoStyles).reduce((acc, pseudoSelector) => {
-      let sel = `${selector}${pseudoSelector}`;
-      acc.push(stringify(sel, psuedoStyles[pseudoSelector]));
-      return acc;
-    }, [])
-  ];
+      if (isDeclaration(value)) {
+        declarations.push(`${hyphenateStyleName(k)}:`, `${value};`);
+      } else if (isAtRule(k)) {
+        const innerRules = parse(value, parents);
+        if (innerRules.length) {
+          nestedRules.push(`${k} { ${innerRules.join(' ')} }`);
+        }
+      } else {
+        nestedRules.push(...parse(value, nestSelectors(parents, k)));
+      }
+    });
+
+    if (!declarations.length) {
+      return nestedRules;
+    }
+
+    return [ stringify(toSelector(parents), declarations), ...nestedRules ];
+  }
 
   return {
     className,
-    cssRules
+    cssRules: parse(styles, ['']),
+    cacheKey
   };
+}
+
+// generates every class before touching the stylesheet or cache, so a
+// throw part way through doesn't leave cached classes with no css
+function insertClasses(stylesList: StyleObject[]) : string[] {
+  const pending: Record<string, string> = {};
+  const generated = stylesList.map(styles => {
+    const rules = generateClass(styles, pending);
+    if(rules.cacheKey) {
+      pending[rules.cacheKey] = rules.className;
+    }
+    return rules;
+  });
+
+  const cssRules = generated.reduce((acc, { cssRules }) => {
+    if(cssRules) {
+      acc.push(...cssRules);
+    }
+    return acc;
+  }, [] as string[]);
+
+  if(cssRules.length) {
+    createOrUpdateStyledNode(cssRules.join('\n'));
+  }
+
+  Object.assign(cache, pending);
+  return generated.map(({ className }) => className);
 }
 
 /**
@@ -96,41 +162,20 @@ function raw(str: string) {
   createOrUpdateStyledNode(str);
 }
 
-function isThemeInvocation(test: unknown) : boolean { return typeof test === 'function' }
+const resolveTheme = (arg: StylishArg) => typeof arg === 'function' ? arg(theme) : arg;
 
+function stylish(styles: StyleObject) : string;
+function stylish(fn: (theme: Theme) => StyleObject[]) : string[];
+function stylish(fn: (theme: Theme) => StyleObject) : string;
+function stylish(...styles: StylishArg[]) : string[];
+function stylish(...args: StylishArg[]) : string | string[] {
+  // theme functions can return an array of style objects, which are
+  // flattened in to the list of classes being created
+  const resolved = args.map(resolveTheme);
+  const classNames = insertClasses(([] as StyleObject[]).concat(...resolved));
 
-type ThemeFunction = (theme: Record<string, string>) => StylishArgs;
-type StylishArgs = Record<string, any> | Array<Record<string, any>> | ThemeFunction
-
-function stylish(styles: StylishArgs, ...extra: any) {
-    if(arguments.length === 1) {
-      if(isThemeInvocation(styles)) {
-        const fn = styles as ThemeFunction
-        styles = fn(theme);
-        if(Array.isArray(styles)) {
-          //@ts-ignore
-          return stylish(...styles);
-        }
-      }
-
-      const { className, cssRules } = generateClass(styles);
-      if(cssRules && cssRules.length > 0) {
-        createOrUpdateStyledNode(cssRules.join('\n'));
-      }
-      return className;
-   }
-
-  const { classNames, cssRules } = [].reduce.call(arguments, (acc, s) => {
-    const { className, cssRules } = generateClass(s);
-    acc.classNames.push(className);
-    if(cssRules) {
-      acc.cssRules.push(...cssRules);
-    }
-    return acc;
-  }, { classNames: [], cssRules: []});
-
-  if(cssRules.length) {
-    createOrUpdateStyledNode(cssRules.join('\n'));
+  if(resolved.length === 1 && !Array.isArray(resolved[0])) {
+    return classNames[0];
   }
 
   return classNames;
@@ -172,15 +217,22 @@ const clearTheme = () => { theme = {}; };
  * @tutorial theme
  * @memberof stylish
  */
-const createTheme = newTheme => { theme = newTheme; };
+const createTheme = (newTheme: Theme) => { theme = newTheme; };
 
 
 stylish.raw = raw;
 stylish.setConfig = config;
+stylish.resetConfig = resetConfig;
 stylish.cache = getCache;
 stylish.theme = getTheme;
 stylish.createTheme = createTheme;
 stylish.clearCache = clearCache;
 stylish.clearTheme = clearTheme;
+
+export type {
+  StyleObject,
+  Theme,
+  ThemeFunction
+};
 
 export default stylish;

@@ -51,68 +51,116 @@ let cache = {};
 let theme = {};
 function createOrUpdateStyledNode(content) {
     const { styleSheetId } = (0, config_1.settings)();
-    let el = document.getElementById(styleSheetId);
-    if (el) {
-        el.innerHTML = `${el.innerHTML}\n${content}`;
+    const existing = document.getElementById(styleSheetId);
+    if (existing) {
+        existing.appendChild(document.createTextNode(`\n${content}`));
         return;
     }
-    el = document.createElement("style");
+    const el = document.createElement("style");
     el.setAttribute("id", styleSheetId);
-    el.innerHTML = content;
+    el.textContent = content;
     document.head.appendChild(el);
+}
+const isSkipped = (value) => value == null || typeof value === 'boolean';
+const isDeclaration = (value) => typeof value === 'string' || typeof value === 'number';
+// after a comma, whitespace is just formatting. a type selector or
+// combinator can't be compounded onto the class, so it gets a space back
+const LIST_DESCENDANT_REGEX = /^[a-zA-Z*>+~]/;
+function nestSelectors(parents, key) {
+    const parts = (0, utils_1.splitSelector)(key).map((part, i) => {
+        if (i === 0)
+            return part;
+        part = part.trim();
+        return LIST_DESCENDANT_REGEX.test(part) ? ` ${part}` : part;
+    });
+    return parents.reduce((acc, parent) => {
+        acc.push(...parts.map(part => `${parent}${part}`));
+        return acc;
+    }, []);
 }
 function keyframes(className, styles) {
     const base = `@keyframes ${className} {`;
     const timings = keys(styles).map(timing => {
         const timingValues = styles[timing];
-        const timingStyles = keys(timingValues).map(timingStyle => {
+        const timingStyles = keys(timingValues)
+            .filter(timingStyle => !isSkipped(timingValues[timingStyle]))
+            .map(timingStyle => {
             return `${(0, utils_1.hyphenateStyleName)(timingStyle)}: ${timingValues[timingStyle]};`;
         });
         return `${timing} { ${timingStyles.join(' ')} }`;
     });
-    return {
-        className,
-        cssRules: [`${base} ${timings.join(' ')} }`]
-    };
+    return `${base} ${timings.join(' ')} }`;
 }
-function generateClass(styles) {
-    const { hash, id, classPrefix } = (0, config_1.settings)();
-    let psuedoStyles = {};
-    let hashedStyles = hash(JSON.stringify(styles));
-    if (cache[hashedStyles]) {
-        return { className: cache[hashedStyles] };
+function generateClass(styles, pending) {
+    const { id, classPrefix } = (0, config_1.settings)();
+    const cacheKey = JSON.stringify(styles);
+    if (cache[cacheKey] || pending[cacheKey]) {
+        return { className: cache[cacheKey] || pending[cacheKey] };
     }
-    let className = `${classPrefix}-${id()}`;
-    cache[hashedStyles] = className;
+    const className = `${classPrefix}-${id()}`;
+    const selector = `.${className}`;
     const rootKeys = keys(styles);
     if (rootKeys.length == 1 &amp;&amp; (0, utils_1.isKeyframes)(rootKeys[0])) {
-        return keyframes(className, styles[rootKeys[0]]);
+        const cssRules = [keyframes(className, styles[rootKeys[0]])];
+        return { className, cssRules, cacheKey };
     }
-    function parse(obj, root = '') {
-        return keys(obj).reduce((acc, k) => {
-            if (typeof obj[k] === "string") {
-                acc.push(`${(0, utils_1.hyphenateStyleName)(k)}:`, `${obj[k]};`);
+    const toSelector = (suffixes) => suffixes.map(s => `${selector}${s}`).join(', ');
+    // returns the rule for obj's own declarations, followed by its nested
+    // rules in the order they were written
+    function parse(obj, parents) {
+        const declarations = [];
+        const nestedRules = [];
+        keys(obj).forEach(k => {
+            const value = obj[k];
+            if (isSkipped(value)) {
+                return;
+            }
+            if (isDeclaration(value)) {
+                declarations.push(`${(0, utils_1.hyphenateStyleName)(k)}:`, `${value};`);
+            }
+            else if ((0, utils_1.isAtRule)(k)) {
+                const innerRules = parse(value, parents);
+                if (innerRules.length) {
+                    nestedRules.push(`${k} { ${innerRules.join(' ')} }`);
+                }
             }
             else {
-                psuedoStyles[`${root}${k}`] = parse(obj[k], `${root}${k}`);
+                nestedRules.push(...parse(value, nestSelectors(parents, k)));
             }
-            return acc;
-        }, []);
+        });
+        if (!declarations.length) {
+            return nestedRules;
+        }
+        return [(0, utils_1.stringify)(toSelector(parents), declarations), ...nestedRules];
     }
-    const mainStyles = parse(styles);
-    const selector = `.${className}`;
-    const cssRules = [
-        (0, utils_1.stringify)(selector, mainStyles),
-        ...keys(psuedoStyles).reduce((acc, pseudoSelector) => {
-            let sel = `${selector}${pseudoSelector}`;
-            acc.push((0, utils_1.stringify)(sel, psuedoStyles[pseudoSelector]));
-            return acc;
-        }, [])
-    ];
     return {
         className,
-        cssRules
+        cssRules: parse(styles, ['']),
+        cacheKey
     };
+}
+// generates every class before touching the stylesheet or cache, so a
+// throw part way through doesn't leave cached classes with no css
+function insertClasses(stylesList) {
+    const pending = {};
+    const generated = stylesList.map(styles => {
+        const rules = generateClass(styles, pending);
+        if (rules.cacheKey) {
+            pending[rules.cacheKey] = rules.className;
+        }
+        return rules;
+    });
+    const cssRules = generated.reduce((acc, { cssRules }) => {
+        if (cssRules) {
+            acc.push(...cssRules);
+        }
+        return acc;
+    }, []);
+    if (cssRules.length) {
+        createOrUpdateStyledNode(cssRules.join('\n'));
+    }
+    Object.assign(cache, pending);
+    return generated.map(({ className }) => className);
 }
 /**
 * Adds raw css to the stylesheet
@@ -124,33 +172,14 @@ function raw(str) {
     str = str.replace(/\s+/g, " ");
     createOrUpdateStyledNode(str);
 }
-function isThemeInvocation(test) { return typeof test === 'function'; }
-function stylish(styles, ...extra) {
-    if (arguments.length === 1) {
-        if (isThemeInvocation(styles)) {
-            const fn = styles;
-            styles = fn(theme);
-            if (Array.isArray(styles)) {
-                //@ts-ignore
-                return stylish(...styles);
-            }
-        }
-        const { className, cssRules } = generateClass(styles);
-        if (cssRules &amp;&amp; cssRules.length > 0) {
-            createOrUpdateStyledNode(cssRules.join('\n'));
-        }
-        return className;
-    }
-    const { classNames, cssRules } = [].reduce.call(arguments, (acc, s) => {
-        const { className, cssRules } = generateClass(s);
-        acc.classNames.push(className);
-        if (cssRules) {
-            acc.cssRules.push(...cssRules);
-        }
-        return acc;
-    }, { classNames: [], cssRules: [] });
-    if (cssRules.length) {
-        createOrUpdateStyledNode(cssRules.join('\n'));
+const resolveTheme = (arg) => typeof arg === 'function' ? arg(theme) : arg;
+function stylish(...args) {
+    // theme functions can return an array of style objects, which are
+    // flattened in to the list of classes being created
+    const resolved = args.map(resolveTheme);
+    const classNames = insertClasses([].concat(...resolved));
+    if (resolved.length === 1 &amp;&amp; !Array.isArray(resolved[0])) {
+        return classNames[0];
     }
     return classNames;
 }
@@ -186,9 +215,10 @@ const clearTheme = () => { theme = {}; };
  * @tutorial theme
  * @memberof stylish
  */
-const createTheme = newTheme => { theme = newTheme; };
+const createTheme = (newTheme) => { theme = newTheme; };
 stylish.raw = raw;
 stylish.setConfig = config_1.config;
+stylish.resetConfig = config_1.resetConfig;
 stylish.cache = getCache;
 stylish.theme = getTheme;
 stylish.createTheme = createTheme;
@@ -209,7 +239,7 @@ exports.default = stylish;
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 3.6.10</a> on Fri Apr 08 2022 10:10:37 GMT-0400 (Eastern Daylight Time) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 3.6.10</a> on Mon Dec 28 2026 14:39:05 GMT-0500 (Eastern Standard Time) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

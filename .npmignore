@@ -7,4 +7,4 @@ dist/tests/**
 jsdoc.json
 tsconfig.json
 .codecov.yml
-.travis.yml
+.github/**

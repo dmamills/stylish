@@ -2,7 +2,7 @@
 
 [![Github](https://img.shields.io/github/stars/dmamills/stylish?style=social)](https://github.com/dmamills/stylish)
 [![codecov.io](https://codecov.io/github/dmamills/stylish/coverage.svg?branch=master)](https://codecov.io/github/dmamills/stylish?branch=master)
-[![Build Status](https://secure.travis-ci.org/dmamills/stylish.png)](http://travis-ci.org/dmamills/stylish)
+[![CI](https://github.com/dmamills/stylish/actions/workflows/ci.yml/badge.svg)](https://github.com/dmamills/stylish/actions/workflows/ci.yml)
 ![Package Size](https://img.shields.io/bundlephobia/minzip/@dmamills/stylish.svg?style=flat-square)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 

@@ -1,6 +1,5 @@
 import browser from 'browser-env';
 import stylish from '../index';
-import { hash } from '../utils';
 
 beforeEach(() => {
   browser();
@@ -8,6 +7,7 @@ beforeEach(() => {
 
 afterEach(() => {
   stylish.clearCache();
+  stylish.resetConfig();
 });
 
 const simpleStyles = {
@@ -22,7 +22,7 @@ describe('stylish config', () => {
     });
 
     const className = stylish(simpleStyles);
-    const styleEl = document.head.querySelector('style');
+    const styleEl = document.head.querySelector('style')!;
     styleEl.id.should.equal('custom-id');
   });
 
@@ -49,7 +49,21 @@ describe('stylish config', () => {
       c2.should.equal('stylish-2');
   });
 
-  it('should not hash empty string', () => {
-    hash('').should.equal(0);
-  })
+  it('should keep earlier settings when setting new ones', () => {
+    stylish.setConfig({ classPrefix: 'custom' });
+    stylish.setConfig({ styleSheetId: 'custom-id' });
+
+    const className = stylish(simpleStyles);
+    className.should.startWith('custom-');
+    document.head.querySelector('style')!.id.should.equal('custom-id');
+  });
+
+  it('should restore the defaults when resetConfig is called', () => {
+    stylish.setConfig({ classPrefix: 'custom', styleSheetId: 'custom-id' });
+    stylish.resetConfig();
+
+    const className = stylish(simpleStyles);
+    className.should.startWith('stylish-');
+    document.head.querySelector('style')!.id.should.equal('stylish-sheet');
+  });
 });
